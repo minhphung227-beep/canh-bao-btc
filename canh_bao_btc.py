@@ -22,10 +22,14 @@ from datetime import datetime, timedelta, timezone
 COINS = {
     # "vung": các vùng giá bạn muốn canh, dạng [thấp, cao, "tên"]. Nhớ cập nhật khi giá đi xa.
     "BTC": {"kraken": "XBTUSD", "bitstamp": "btcusd", "vung": [
-        [50600, 51100, "kháng cự 4H"],
-        [48500, 48760, "hỗ trợ 4H"],
+        [50200, 50700, "kháng cự 4H"],
+        [48500, 48760, "bản lề (hỗ trợ cũ)"],
+        [47450, 47900, "hỗ trợ 4H"],
     ]},
-    "ETH": {"kraken": "ETHUSD", "bitstamp": "ethusd", "vung": []},
+    "ETH": {"kraken": "ETHUSD", "bitstamp": "ethusd", "vung": [
+        [1600, 1625, "kháng cự 4H"],
+        [1523, 1533, "hỗ trợ 4H"],
+    ]},
 }
 TP = 1.4             # % chốt lời của lệnh giả lập
 SL = 1.2             # % cắt lỗ của lệnh giả lập
@@ -33,6 +37,9 @@ PHI = 0.12           # % phí + trượt giá cho cả vào và ra
 GIU_TOI_DA = 12      # giờ, quá thì đóng lệnh giả lập
 NGHI = 4             # giờ, không lặp lại cùng một cảnh báo
 BIEN_DO_MANH = 3.0   # nến 15m dài gấp mấy lần trung bình thì báo
+CHAY_4H = 1.5        # % giảm (tăng) so với đỉnh (đáy) 4 giờ gần nhất thì báo
+BAO_LAI = 1.0        # % chạy thêm cùng hướng thì báo lại, không đợi hết NGHI giờ
+BU_NEN = 12          # số nến 15m xử lý bù khi GitHub chạy trễ (12 nến = 3 giờ)
 FILE_NHO = os.environ.get("FILE_NHO", "trang_thai.json")
 # -----------------------------------------------------
 
@@ -122,6 +129,11 @@ def phan_tich(ten, m15, h1, h4, d1, vung, doi_chieu=None):
     for lo, hi, nhan in vung:
         if l <= hi and h >= lo:
             ra.append((f"vung_{lo}_{hi}", f"🟡 {ten}: chạm vùng {nhan} {so(lo)}–{so(hi)}\nGiá {so(c)}\n{nen_tang}", 0))
+        c_truoc = m15[-2][4]
+        if c < lo <= c_truoc:
+            ra.append((f"thung_{lo}", f"❗ {ten}: nến 15m đóng DƯỚI vùng {nhan} {so(lo)}–{so(hi)}\nGiá {so(c)}, chờ nến 4H xác nhận\n{nen_tang}", 0))
+        if c > hi >= c_truoc:
+            ra.append((f"vuot_{hi}", f"❗ {ten}: nến 15m đóng TRÊN vùng {nhan} {so(lo)}–{so(hi)}\nGiá {so(c)}, chờ nến 4H xác nhận\n{nen_tang}", 0))
         n4, n4_truoc = h4[-1], h4[-2]
         if n4[0] + 14400 == t + M15:         # nến 4H vừa đóng
             if n4[4] > hi >= n4_truoc[4]:
@@ -134,9 +146,39 @@ def phan_tich(ten, m15, h1, h4, d1, vung, doi_chieu=None):
     return ra
 
 
+def dang_chay(st, ten, m15, vung):
+    """Báo khi giá đang giảm hoặc tăng liên tục, và báo lại mỗi khi chạy thêm BAO_LAI %."""
+    t, _, _, _, c, _ = m15[-1]
+    truoc = m15[-96:-1]
+    day, dinh = min(r[3] for r in truoc), max(r[2] for r in truoc)
+    giam = (1 - c / max(r[2] for r in m15[-16:])) * 100
+    tang = (c / min(r[3] for r in m15[-16:]) - 1) * 100
+    if c < day or (giam >= CHAY_4H and giam > tang):
+        s, moc, chay = -1, day, giam
+    elif c > dinh or tang >= CHAY_4H:
+        s, moc, chay = 1, dinh, tang
+    else:
+        return None
+    cu = st["chay"].get(ten)
+    if cu and cu["s"] == s and t - cu["t"] < NGHI * 3600 and s * (c / cu["gia"] - 1) * 100 < BAO_LAI:
+        return None
+    st["chay"][ten] = {"s": s, "gia": c, "t": t}
+    pha = c < moc if s < 0 else c > moc
+    dong = [f"{'📉' if s < 0 else '📈'} {ten}: đang {'GIẢM' if s < 0 else 'TĂNG'} {chay:.1f}% "
+            f"so với {'đỉnh' if s < 0 else 'đáy'} 4 giờ", f"Giá {so(c)}"]
+    if pha:
+        dong.append(f"{'Thủng đáy' if s < 0 else 'Vượt đỉnh'} 24h ({so(moc)})")
+    xa = [v for v in vung if (v[1] < c if s < 0 else v[0] > c)]
+    if xa:
+        v = max(xa, key=lambda v: v[1]) if s < 0 else min(xa, key=lambda v: v[0])
+        dong.append(f"Vùng kế tiếp: {v[2]} {so(v[0])}–{so(v[1])}")
+    dong.append("Đang có lệnh ngược hướng thì kiểm tra stop loss ngay.")
+    return "\n".join(dong)
+
+
 def cap_nhat_gia_lap(st, ten, m15):
-    """Đóng lệnh giả lập khi chạm SL/TP. Một nến chạm cả hai thì tính là thua."""
-    con = []
+    """Đóng lệnh giả lập khi chạm SL/TP. Một nến chạm cả hai thì tính là thua. Trả về các tin."""
+    con, tin = [], []
     for g in st["mo"]:
         if g["coin"] != ten:
             con.append(g)
@@ -153,10 +195,14 @@ def cap_nhat_gia_lap(st, ten, m15):
                 kq = s * (c / e - 1) * 100
             if kq is not None:
                 st["dong"].append({"coin": ten, "s": s, "t": g["t"], "r": round(kq - PHI, 3)})
+                tin.append(f"📒 {ten}: lệnh giả lập {'long' if s > 0 else 'short'} từ {so(e)} đã đóng, "
+                           f"{'dính stop loss' if kq == -SL else 'chạm chốt lời' if kq == TP else 'hết giờ'} "
+                           f"({kq - PHI:+.1f}% sau phí)")
                 break
         if kq is None:
             con.append(g)
     st["mo"] = con
+    return tin
 
 
 def bao_cao(st):
@@ -173,7 +219,7 @@ def bao_cao(st):
 
 
 def doc():
-    st = {"mo": [], "dong": [], "bao": {}, "nen": {}, "tuan": ""}
+    st = {"mo": [], "dong": [], "bao": {}, "nen": {}, "chay": {}, "tuan": ""}
     try:
         with open(FILE_NHO, encoding="utf-8") as f:
             st.update(json.load(f))
@@ -207,14 +253,20 @@ def xu_ly(st, ten, cf, m15, h1, h4, d1, doi_chieu):
     t = m15[-1][0]
     if st["nen"].get(ten) == t:
         return []
-    cap_nhat_gia_lap(st, ten, m15)
-    tin = []
+    gio = "\n🕐 " + datetime.fromtimestamp(t + M15, VN).strftime("%H:%M %d/%m")
+    tin = [x + gio for x in cap_nhat_gia_lap(st, ten, m15)]
+    chay = dang_chay(st, ten, m15, cf["vung"])
+    if chay:
+        tin.append(chay + gio)
     for ma, nd, s in phan_tich(ten, m15, h1, h4, d1, cf["vung"], doi_chieu):
         khoa = f"{ten}_{ma}"
         if t - st["bao"].get(khoa, 0) < NGHI * 3600:
             continue
         st["bao"][khoa] = t
-        tin.append(nd + "\n🕐 " + datetime.fromtimestamp(t + M15, VN).strftime("%H:%M %d/%m"))
+        cu = st["chay"].get(ten)
+        if s and cu and cu["s"] == -s and t - cu["t"] < NGHI * 3600:
+            nd += f"\n🚫 Giá đang {'giảm' if s > 0 else 'tăng'} mạnh, tín hiệu này đi NGƯỢC đà."
+        tin.append(nd + gio)
         if s and not any(g["coin"] == ten for g in st["mo"]):
             st["mo"].append({"coin": ten, "s": s, "e": m15[-1][4], "t": t + M15})
     st["nen"][ten] = t
@@ -227,14 +279,16 @@ def mot_lan():
         try:
             k = cf["kraken"]
             m15, *lon = [nen(k, p) for p in (15, 60, 240, 1440)]
-            # Lịch chạy có thể trễ, nên xử lý bù tối đa 4 nến 15m chưa xem
-            chua = [i for i in range(len(m15) - 4, len(m15)) if m15[i][0] > st["nen"].get(ten, 0)]
+            # Lịch chạy có thể trễ, nên xử lý bù các nến 15m chưa xem
+            chua = [i for i in range(len(m15) - BU_NEN, len(m15)) if m15[i][0] > st["nen"].get(ten, 0)]
+            tin = []
             for i in chua if ten in st["nen"] else chua[-1:]:
                 het = m15[i][0] + M15
                 bo = [[r for r in x if r[0] + g <= het] for x, g in zip(lon, (3600, 14400, 86400))]
-                for m in xu_ly(st, ten, cf, m15[:i + 1], *bo,
-                               lambda t, p=cf["bitstamp"]: nen_doi_chieu(p, t)):
-                    gui(m)
+                tin += xu_ly(st, ten, cf, m15[:i + 1], *bo,
+                             lambda t, p=cf["bitstamp"]: nen_doi_chieu(p, t))
+            if tin:
+                gui("\n\n".join(tin) + f"\n\nGiá {ten} mới nhất: {so(m15[-1][4])}")
         except Exception as e:
             loi += 1
             print(f"{ten}: lỗi {type(e).__name__}: {e}", file=sys.stderr)
